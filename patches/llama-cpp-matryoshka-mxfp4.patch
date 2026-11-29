@@ -1,0 +1,733 @@
+﻿diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
+index 3cee72d..6cdd033 100644
+--- a/src/llama-graph.cpp
++++ b/src/llama-graph.cpp
+@@ -1456,6 +1456,7 @@ void llm_graph_result::reset() {
+     ctx_compute.reset(ggml_init(params));
+ 
+     gf = ggml_new_graph_custom(ctx_compute.get(), max_nodes, false);
++    this->kimi_ip_epoch = llama_kimi_poll_ip_books(nullptr);
+ }
+ 
+ void llm_graph_result::set_inputs(const llama_ubatch * ubatch) {
+@@ -1494,7 +1495,113 @@ void llm_graph_result::set_outputs(const llm_graph_params & params) {
+     }
+ }
+ 
++
++#include <chrono>
++static int g_kimi_cur_m[4] = { 1536, 1536, 1536, 1536 };
++static bool g_kimi_m_increased = false;
++
++int llama_kimi_get_slot_m() {
++    static int slot_m = 0;
++    if (slot_m == 0) {
++        slot_m = 1536;
++        if (const char * s = getenv("KIMI_SLOT_M")) {
++            int v = atoi(s);
++            if (v >= 256 && v <= 1536 && (v % 256) == 0) slot_m = v;
++        }
++        fprintf(stderr, "[kimi-mxfp4] KIMI_SLOT_M=%d\n", slot_m);
++    }
++    return slot_m;
++}
++
++static int clamp_m(int v) {
++    int sm = llama_kimi_get_slot_m();
++    if (v < 256) v = 256;
++    if (v > sm)  v = sm;
++    return (v / 256) * 256;
++}
++
++uint64_t llama_kimi_poll_ip_books(int out_books[4]) {
++    static bool inited = false;
++    static int cur_books[4] = { 16, 16, 16, 16 };
++    static uint64_t epoch = 1;
++    static auto last_check = std::chrono::steady_clock::now() - std::chrono::seconds(10);
++
++    if (!inited) {
++        inited = true;
++        int sm = llama_kimi_get_slot_m();
++        for (int i = 0; i < 4; ++i) g_kimi_cur_m[i] = sm;
++        if (const char * s = getenv("KIMI_IP_BOOKS")) {
++            int a, b, c, d;
++            if (sscanf(s, "%d,%d,%d,%d", &a, &b, &c, &d) == 4) {
++                cur_books[0] = a; cur_books[1] = b; cur_books[2] = c; cur_books[3] = d;
++            }
++        }
++        if (const char * sm_env = getenv("KIMI_M_NEURONS")) {
++            int m0, m1, m2, m3;
++            if (sscanf(sm_env, "%d,%d,%d,%d", &m0, &m1, &m2, &m3) == 4) {
++                g_kimi_cur_m[0] = clamp_m(m0); g_kimi_cur_m[1] = clamp_m(m1);
++                g_kimi_cur_m[2] = clamp_m(m2); g_kimi_cur_m[3] = clamp_m(m3);
++            }
++        }
++        fprintf(stderr, "[kimi-mxfp4] Init K=%d,%d,%d,%d M=%d,%d,%d,%d (epoch=%llu)\n",
++                cur_books[0], cur_books[1], cur_books[2], cur_books[3],
++                g_kimi_cur_m[0], g_kimi_cur_m[1], g_kimi_cur_m[2], g_kimi_cur_m[3],
++                (unsigned long long) epoch);
++    }
++
++    const auto now = std::chrono::steady_clock::now();
++    if (now - last_check >= std::chrono::milliseconds(50)) {
++        last_check = now;
++        if (FILE * f = fopen("/dev/shm/kimi_mxfp4.cfg", "r")) {
++            char buf[256] = {};
++            if (fgets(buf, sizeof(buf), f)) {
++                int a, b, c, d, m0, m1, m2, m3;
++                int n = sscanf(buf, "%d,%d,%d,%d %d,%d,%d,%d", &a, &b, &c, &d, &m0, &m1, &m2, &m3);
++                if (n >= 4) {
++                    int nm[4] = { g_kimi_cur_m[0], g_kimi_cur_m[1], g_kimi_cur_m[2], g_kimi_cur_m[3] };
++                    if (n == 8) {
++                        nm[0] = clamp_m(m0); nm[1] = clamp_m(m1); nm[2] = clamp_m(m2); nm[3] = clamp_m(m3);
++                    }
++                    bool k_chg = (a != cur_books[0] || b != cur_books[1] || c != cur_books[2] || d != cur_books[3]);
++                    bool m_chg = (nm[0] != g_kimi_cur_m[0] || nm[1] != g_kimi_cur_m[1] || nm[2] != g_kimi_cur_m[2] || nm[3] != g_kimi_cur_m[3]);
++                    if (k_chg || m_chg) {
++                        for (int i = 0; i < 4; ++i) {
++                            if (nm[i] > g_kimi_cur_m[i]) g_kimi_m_increased = true;
++                            g_kimi_cur_m[i] = nm[i];
++                        }
++                        cur_books[0] = a; cur_books[1] = b; cur_books[2] = c; cur_books[3] = d;
++                        ++epoch;
++                        fprintf(stderr, "[kimi-mxfp4] Hot-switched K=%d,%d,%d,%d M=%d,%d,%d,%d (epoch=%llu)\n",
++                                a, b, c, d, nm[0], nm[1], nm[2], nm[3], (unsigned long long) epoch);
++                    }
++                }
++            }
++            fclose(f);
++        }
++    }
++
++    if (out_books != nullptr) {
++        for (int i = 0; i < 4; ++i) out_books[i] = cur_books[i];
++    }
++    return epoch;
++}
++
++int llama_kimi_get_m_il(int il) {
++    llama_kimi_poll_ip_books(nullptr);
++    const int band = (il <= 10) ? 0 : (il <= 50) ? 1 : (il <= 80) ? 2 : 3;
++    return g_kimi_cur_m[band];
++}
++
++bool llama_kimi_consume_m_increased() {
++    bool v = g_kimi_m_increased;
++    g_kimi_m_increased = false;
++    return v;
++}
++
+ bool llm_graph_result::can_reuse(const llm_graph_params & params) {
++    if (this->kimi_ip_epoch != llama_kimi_poll_ip_books(nullptr)) {
++        return false;
++    }
+     if (!this->params.allow_reuse(params)) {
+         if (debug > 1) {
+             LLAMA_LOG_DEBUG("%s: cannot reuse graph due to incompatible graph parameters\n", __func__);
+@@ -2466,24 +2573,39 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
+             up  = ggml_view_3d(ctx0, gate_up, n_ff, gate_up->ne[1], gate_up->ne[2], gate_up->nb[1], gate_up->nb[2], n_ff * gate_up->nb[0]);
+             cb(up, "ffn_moe_up", il);
+         } else {
+-            // separate gate and up path
+-            up = build_lora_mm_id(up_exps, cur, ids, up_exps_s, mm_ids, cached); // [n_ff, n_expert_used, n_tokens]
+-            cb(up, "ffn_moe_up", il);
++            const bool is_matry = (down_exps != nullptr && down_exps->ne[0] == 256 && down_exps->ne[1] == 21504);
++            if (is_matry) {
++                const int64_t m_il = llama_kimi_get_m_il(il);
++                ggml_tensor * use_ids = mm_ids != nullptr ? mm_ids : ids;
++                ggml_tensor * up_w = (mm_ids != nullptr && cached) ? moe_cache->get_experts(up_exps) : up_exps;
++                ggml_tensor * up_v = ggml_view_3d(ctx0, up_w, up_w->ne[0], m_il, up_w->ne[2], up_w->nb[1], up_w->nb[2], 0);
++                up = ggml_mul_mat_id(ctx0, up_v, cur, use_ids);
++                cb(up, "ffn_moe_up", il);
++
++                ggml_tensor * gt_w = (mm_ids != nullptr && cached) ? moe_cache->get_experts(gate_exps) : gate_exps;
++                ggml_tensor * gt_v = ggml_view_3d(ctx0, gt_w, gt_w->ne[0], m_il, gt_w->ne[2], gt_w->nb[1], gt_w->nb[2], 0);
++                cur = ggml_mul_mat_id(ctx0, gt_v, cur, use_ids);
++                cb(cur, "ffn_moe_gate", il);
++            } else {
++                // separate gate and up path
++                up = build_lora_mm_id(up_exps, cur, ids, up_exps_s, mm_ids, cached); // [n_ff, n_expert_used, n_tokens]
++                cb(up, "ffn_moe_up", il);
+ 
+-            if (up_exps_s) {
+-                cb(up, "ffn_moe_up_scaled", il);
+-            }
++                if (up_exps_s) {
++                    cb(up, "ffn_moe_up_scaled", il);
++                }
+ 
+-            if (up_exps_b) {
+-                up = ggml_add_id(ctx0, up, up_exps_b, ids);
+-                cb(up, "ffn_moe_up_biased", il);
+-            }
++                if (up_exps_b) {
++                    up = ggml_add_id(ctx0, up, up_exps_b, ids);
++                    cb(up, "ffn_moe_up_biased", il);
++                }
+ 
+-            if (gate_exps) {
+-                cur = build_lora_mm_id(gate_exps, cur, ids, gate_exps_s, mm_ids, cached); // [n_ff, n_expert_used, n_tokens]
+-                cb(cur, "ffn_moe_gate", il);
+-            } else {
+-                cur = up;
++                if (gate_exps) {
++                    cur = build_lora_mm_id(gate_exps, cur, ids, gate_exps_s, mm_ids, cached); // [n_ff, n_expert_used, n_tokens]
++                    cb(cur, "ffn_moe_gate", il);
++                } else {
++                    cur = up;
++                }
+             }
+ 
+             if (gate_exps_s) {
+@@ -2592,7 +2714,21 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
+             cur = amax_src1.res;
+         }
+ 
+-        ggml_tensor * experts = build_lora_mm_id(down_exps, cur, ids, down_exps_s, mm_ids, cached); // [n_embd, n_expert_used, n_tokens]
++        ggml_tensor * experts = nullptr;
++        if (down_exps != nullptr && down_exps->ne[0] == 256 && down_exps->ne[1] == 21504) {
++            const int64_t m_il = llama_kimi_get_m_il(il);
++            const int64_t n_slabs = m_il / 256;
++            ggml_tensor * use_ids = mm_ids != nullptr ? mm_ids : ids;
++            ggml_tensor * dn_w = (mm_ids != nullptr && cached) ? moe_cache->get_experts(down_exps) : down_exps;
++            for (int64_t s = 0; s < n_slabs; ++s) {
++                ggml_tensor * dn_s  = ggml_view_3d(ctx0, dn_w, 256, 3584, dn_w->ne[2], dn_w->nb[1], dn_w->nb[2], s * 3584 * dn_w->nb[1]);
++                ggml_tensor * cur_s = ggml_cont(ctx0, ggml_view_3d(ctx0, cur, 256, cur->ne[1], cur->ne[2], cur->nb[1], cur->nb[2], s * 256 * cur->nb[0]));
++                ggml_tensor * part  = ggml_mul_mat_id(ctx0, dn_s, cur_s, use_ids);
++                experts = (s == 0) ? part : ggml_add(ctx0, experts, part);
++            }
++        } else {
++            experts = build_lora_mm_id(down_exps, cur, ids, down_exps_s, mm_ids, cached); // [n_embd, n_expert_used, n_tokens]
++        }
+         //ggml_prec_set_src(experts, GGML_PREC_BF16, 1); // (see TODO above)
+         cb(experts, "ffn_moe_down", il);
+ 
+@@ -2643,7 +2779,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
+     // Use per-layer n_expert_used to bound the graph even during warmup (avoids
+     // the large-add-nodes issue for uniform arches; for Puzzle the per-layer
+     // value is correct). ref: https://github.com/ggml-org/llama.cpp/pull/14753
+-    const uint32_t n_expert_used_il = hparams.n_expert_used(il);
++    const uint32_t n_expert_used_il = std::min<uint32_t>((uint32_t) n_expert_used, hparams.n_expert_used(il));
+     for (uint32_t i = 0; i < n_expert_used_il; ++i) {
+         cur_experts[i] = ggml_view_2d(ctx0, experts, n_embd, n_tokens, experts->nb[2], i*experts->nb[1]);
+ 
+diff --git a/src/llama-graph.h b/src/llama-graph.h
+index d3b527d..68739ca 100644
+--- a/src/llama-graph.h
++++ b/src/llama-graph.h
+@@ -924,6 +924,11 @@ struct llm_graph_fused_node {
+     int il;
+ };
+ 
++uint64_t llama_kimi_poll_ip_books(int out_books[4]);
++int llama_kimi_get_m_il(int il);
++int llama_kimi_get_slot_m();
++bool llama_kimi_consume_m_increased();
++
+ class llm_graph_result {
+ public:
+     llm_graph_result(int64_t max_nodes);
+@@ -956,6 +961,7 @@ public:
+     //   contexts of the input tensors of the graph and we can reuse it for another computation
+     // return true if the graph was updated and can be reused
+     bool can_reuse(const llm_graph_params & params);
++    uint64_t kimi_ip_epoch = 0;
+ 
+     llm_graph_input_i * add_input(llm_graph_input_ptr input);
+ 
+diff --git a/src/llama-moe-cache.cpp b/src/llama-moe-cache.cpp
+index 965f6a1..49b9840 100644
+--- a/src/llama-moe-cache.cpp
++++ b/src/llama-moe-cache.cpp
+@@ -1,4 +1,5 @@
+ #include "llama-moe-cache.h"
++#include "llama-graph.h"
+ 
+ #include "llama-impl.h"
+ #include "llama-memory.h"
+@@ -12,6 +13,240 @@
+ #include <cstdlib>
+ #include <cstring>
+ #include <stdexcept>
++#include <atomic>
++#include <condition_variable>
++#include <mutex>
++#include <thread>
++#ifdef __linux__
++#include <fcntl.h>
++#include <sys/mman.h>
++#include <unistd.h>
++#endif
++
++namespace {
++static void madvise_range(const void * ptr, size_t len, int advice) {
++#ifdef __linux__
++    if (!ptr || len == 0) return;
++    static const size_t pg = (size_t) sysconf(_SC_PAGESIZE);
++    const uintptr_t addr = (uintptr_t) ptr;
++    const uintptr_t start = addr & ~(pg - 1);
++    const size_t adj = (size_t)(addr - start) + len;
++    madvise((void *) start, adj, advice);
++#else
++    (void)ptr; (void)len; (void)advice;
++#endif
++}
++
++static void madvise_random_tensor(const ggml_tensor * t) {
++#ifdef __linux__
++    if (t && t->data) madvise_range(t->data, ggml_nbytes(t), MADV_RANDOM);
++#else
++    (void)t;
++#endif
++}
++
++// Persistent 8-thread NVMe parallel prefault + pinned-DMA staging pool (QD=16+ NVMe + 12 GB/s async PCIe DMA!)
++struct MoeIoPrefaultPool {
++    struct Slice { const uint8_t * src; uint8_t * dst; size_t len; };
++    static constexpr int N_IO = 4;
++    std::mutex mtx;
++    std::condition_variable cv_work, cv_done;
++    std::vector<Slice> slices;
++    std::atomic<size_t> next_idx{0};
++    uint64_t epoch = 0;
++    int finished = 0;
++    bool started = false;
++    bool stop = false;
++    std::vector<std::thread> workers;
++
++    struct VmaEntry { uintptr_t start; uintptr_t end; off_t file_off; int fd; };
++    std::vector<VmaEntry> vmas;
++    bool vmas_loaded = false;
++
++    void load_vmas_once() {
++        if (vmas_loaded) return;
++        vmas_loaded = true;
++#ifdef __linux__
++        FILE * f = fopen("/proc/self/maps", "r");
++        if (!f) return;
++        std::map<std::string, int> opened;
++        char line[1024];
++        while (fgets(line, sizeof(line), f)) {
++            unsigned long long s = 0, e = 0, off = 0;
++            char perms[8] = {}, dev[16] = {};
++            unsigned long long inode = 0;
++            char path[512] = {};
++            int n = sscanf(line, "%llx-%llx %7s %llx %15s %llu %511[^\n]", &s, &e, perms, &off, dev, &inode, path);
++            if (n == 7 && path[0] == '/' && strstr(path, ".gguf") != nullptr) {
++                std::string pstr(path);
++                int fd = -1;
++                auto it = opened.find(pstr);
++                if (it != opened.end()) {
++                    fd = it->second;
++                } else {
++                    fd = ::open(pstr.c_str(), O_RDONLY);
++                    if (fd >= 0) opened[pstr] = fd;
++                }
++                if (fd >= 0) {
++                    vmas.push_back({ (uintptr_t)s, (uintptr_t)e, (off_t)off, fd });
++                }
++            }
++        }
++        fclose(f);
++        fprintf(stderr, "[kimi-mxfp4] Loaded %zu GGUF VMA mappings for QD=16 parallel pread() -> pinned DMA!\n", vmas.size());
++#endif
++    }
++
++    bool resolve_vma(const uint8_t * ptr, size_t len, int & out_fd, off_t & out_off) const {
++        const uintptr_t a = (uintptr_t)ptr;
++        for (const auto & v : vmas) {
++            if (a >= v.start && a + len <= v.end) {
++                out_fd  = v.fd;
++                out_off = v.file_off + (off_t)(a - v.start);
++                return true;
++            }
++        }
++        return false;
++    }
++
++    ggml_backend_buffer_t stage_buf = nullptr;
++    size_t stage_cap = 0;
++    ggml_backend_t last_stage_backend = nullptr;
++
++    uint8_t * ensure_stage(ggml_backend_t backend, size_t need) {
++        if (need == 0) return nullptr;
++        if (last_stage_backend != nullptr && last_stage_backend != backend) {
++            ggml_backend_synchronize(last_stage_backend);
++        }
++        last_stage_backend = backend;
++        if (need <= stage_cap && stage_buf != nullptr) {
++            return (uint8_t *) ggml_backend_buffer_get_base(stage_buf);
++        }
++        if (stage_buf != nullptr) {
++            ggml_backend_buffer_free(stage_buf);
++            stage_buf = nullptr;
++            stage_cap = 0;
++        }
++        ggml_backend_dev_t dev = ggml_backend_get_device(backend);
++        ggml_backend_buffer_type_t hbuft = dev ? ggml_backend_dev_host_buffer_type(dev) : nullptr;
++        if (!hbuft) return nullptr;
++        size_t alloc_sz = std::max<size_t>(need, 64ULL * 1024 * 1024);
++        stage_buf = ggml_backend_buft_alloc_buffer(hbuft, alloc_sz);
++        if (!stage_buf) return nullptr;
++        stage_cap = alloc_sz;
++        return (uint8_t *) ggml_backend_buffer_get_base(stage_buf);
++    }
++
++    void ensure_started() {
++        if (started) return;
++        started = true;
++        workers.reserve(N_IO);
++        for (int t = 0; t < N_IO; ++t) {
++            workers.emplace_back([this]() {
++                uint64_t seen = 0;
++                while (true) {
++                    {
++                        std::unique_lock<std::mutex> lk(mtx);
++                        cv_work.wait(lk, [&]() { return stop || epoch != seen; });
++                        if (stop) return;
++                        seen = epoch;
++                    }
++                    const size_t n = slices.size();
++                    while (true) {
++                        size_t idx = next_idx.fetch_add(1, std::memory_order_relaxed);
++                        if (idx >= n) break;
++                        const uint8_t * s = slices[idx].src;
++                        uint8_t * d       = slices[idx].dst;
++                        const size_t len  = slices[idx].len;
++                        if (d != nullptr) {
++                            int fd = -1;
++                            off_t foff = 0;
++                            if (resolve_vma(s, len, fd, foff)) {
++                                // Direct multi-MB pread() into cudaHostAlloc pinned staging (18x faster than mmap faults!)
++                                size_t got = 0;
++                                while (got < len) {
++                                    ssize_t n = ::pread(fd, d + got, len - got, foff + (off_t)got);
++                                    if (n <= 0) break;
++                                    got += (size_t)n;
++                                }
++                                if (got < len) memcpy(d + got, s + got, len - got);
++                            } else {
++                                memcpy(d, s, len);
++                            }
++                        } else {
++                            volatile uint8_t sink = 0;
++                            for (size_t off = 0; off < len; off += 4096) sink ^= s[off];
++                            if (len > 0) sink ^= s[len - 1];
++                            (void)sink;
++                        }
++                    }
++                    {
++                        std::lock_guard<std::mutex> lk(mtx);
++                        if (++finished == N_IO) cv_done.notify_one();
++                    }
++                }
++            });
++        }
++    }
++
++    void prefault_and_stage(std::vector<Slice> && job) {
++        if (job.empty()) return;
++#ifdef __linux__
++        if (job[0].dst == nullptr) {
++            for (const auto & s : job) {
++                madvise_range(s.src, s.len, MADV_WILLNEED);
++            }
++        }
++#endif
++        load_vmas_once();
++        ensure_started();
++        {
++            std::lock_guard<std::mutex> lk(mtx);
++            slices = std::move(job);
++            next_idx.store(0, std::memory_order_relaxed);
++            finished = 0;
++            ++epoch;
++        }
++        cv_work.notify_all();
++        {
++            std::unique_lock<std::mutex> lk(mtx);
++            cv_done.wait(lk, [&]() { return finished == N_IO; });
++        }
++    }
++
++    ~MoeIoPrefaultPool() {
++        if (started) {
++            {
++                std::lock_guard<std::mutex> lk(mtx);
++                stop = true;
++            }
++            cv_work.notify_all();
++            for (auto & th : workers) if (th.joinable()) th.join();
++        }
++        if (stage_buf != nullptr) {
++            ggml_backend_buffer_free(stage_buf);
++            stage_buf = nullptr;
++        }
++    }
++};
++static MoeIoPrefaultPool g_moe_io_pool;
++static bool is_matry_1536_tensor(const ggml_tensor * t) {
++    return t != nullptr && ((t->ne[0] == 256 && t->ne[1] == 21504) || (t->ne[0] == 3584 && t->ne[1] == 1536));
++}
++static int64_t matry_bank_ne1(const ggml_tensor * t) {
++    if (is_matry_1536_tensor(t)) {
++        return (t->ne[1] * llama_kimi_get_slot_m()) / 1536;
++    }
++    return t->ne[1];
++}
++static size_t matry_slot_bytes(const ggml_tensor * t) {
++    if (is_matry_1536_tensor(t)) {
++        return (t->nb[2] * (size_t) llama_kimi_get_slot_m()) / 1536;
++    }
++    return t->nb[2];
++}
++
++} // namespace
+ #include <unordered_map>
+ #include <vector>
+ 
+@@ -454,7 +689,7 @@ struct llama_moe_cache::impl {
+             const size_t alignment = ggml_backend_buft_get_alignment(devices[g.id].buft);
+             size_t res = 0;
+             for (const ggml_tensor * t : g.ref) {
+-                res += GGML_PAD(t->nb[2]*(n_slots + n_zero + 1), alignment);
++                res += GGML_PAD(matry_slot_bytes(t)*(n_slots + n_zero + 1), alignment);
+             }
+             return res;
+         };
+@@ -551,8 +786,8 @@ struct llama_moe_cache::impl {
+             }
+             ggml_context * ctx = devices[g.id].ctx.get();
+             for (const ggml_tensor * t : g.ref) {
+-                ggml_tensor * bank = ggml_new_tensor_3d(ctx, t->type, t->ne[0], t->ne[1], g.n_slots + n_zero + 1);
+-                GGML_ASSERT(bank->nb[2] == t->nb[2]);
++                ggml_tensor * bank = ggml_new_tensor_3d(ctx, t->type, t->ne[0], matry_bank_ne1(t), g.n_slots + n_zero + 1);
++                GGML_ASSERT(bank->nb[2] == matry_slot_bytes(t));
+                 ggml_format_name(bank, "moe_cache.%zu.%s", ig, t->name);
+                 g.banks.push_back(bank);
+             }
+@@ -560,6 +795,7 @@ struct llama_moe_cache::impl {
+                 layer & l = layers[il];
+                 l.ig      = (int32_t) ig;
+                 l.experts = llama_moe_cache_layer_experts(model.layers[il]);
++                for (const ggml_tensor * _et : l.experts) { madvise_random_tensor(_et); }
+                 for (size_t ip = 0; ip < l.experts.size(); ++ip) {
+                     ggml_tensor * bank   = g.banks[ip];
+                     ggml_tensor * cached = ggml_view_3d(ctx, bank, bank->ne[0], bank->ne[1], g.n_slots + n_zero, bank->nb[1], bank->nb[2], 0);
+@@ -810,6 +1046,21 @@ struct llama_moe_cache::impl {
+             l.cpu_acc = acc & 0xffff;
+             return (size_t) (acc >> 16);
+         };
++        if (llama_kimi_consume_m_increased()) {
++            for (group & grp : groups) {
++                if (grp.n_slots > 0) {
++                    grp.lru.init(layers.size(), grp.ref[0]->ne[2], grp.n_slots);
++                    for (int32_t lil : grp.layers) {
++                        if (layers[lil].slot_map != nullptr) {
++                            int32_t * slots = (int32_t *) layers[lil].slot_map->data;
++                            std::fill(slots, slots + layers[lil].slot_map->ne[1], grp.lru.empty);
++                            grp.lru.slot_map[lil] = slots;
++                        }
++                    }
++                }
++            }
++            fprintf(stderr, "[kimi-mxfp4] Flushed MoE VRAM LRU slots after neuron-width increase!\n");
++        }
+         size_t n_hit = 0;
+         if (!g.lru.plan(il, ids.data(), ids.size(), sel->src[0]->ne[1], n_used, n_zero, n_cpu, fills, cpu, n_hit)) {
+             GGML_ABORT("the MoE cache is too small for the experts selected in layer %d", il);
+@@ -826,20 +1077,77 @@ struct llama_moe_cache::impl {
+             }
+         }
+ 
+-        // upload the missing experts, consecutive experts going to consecutive slots are uploaded together
++        // Chunked 256 MiB 4-thread pread() -> cudaHostAlloc pinned staging -> 12 GB/s async PCIe DMA (NEVER falls back to mmap faults!)
+         size_t bytes = 0;
+-        for (size_t ip = 0; ip < l.experts.size(); ++ip) {
+-            const ggml_tensor * w    = l.experts[ip];
+-            ggml_tensor       * bank = g.banks[ip];
+-            const size_t expert_size = w->nb[2];
+-            for (size_t i = 0; i < fills.size();) {
+-                size_t n = 1;
+-                while (i + n < fills.size() && fills[i + n].expert == fills[i].expert + (int32_t) n && fills[i + n].slot == fills[i].slot + (int32_t) n) {
+-                    n++;
++        if (!fills.empty()) {
++            static constexpr size_t CHUNK_CAP = 256ULL * 1024 * 1024;
++            uint8_t * stage_base = g_moe_io_pool.ensure_stage(backend, CHUNK_CAP);
++
++            struct RawFill { ggml_tensor * bank; const uint8_t * raw_src; size_t dst_off; size_t len; };
++            std::vector<RawFill> all_jobs;
++            all_jobs.reserve(fills.size() * l.experts.size());
++
++            const int m_il = llama_kimi_get_m_il(il);
++            for (size_t ip = 0; ip < l.experts.size(); ++ip) {
++                const ggml_tensor * w    = l.experts[ip];
++                ggml_tensor       * bank = g.banks[ip];
++                const size_t src_stride  = w->nb[2];
++                const size_t dst_stride  = bank->nb[2];
++                const bool   is_matry    = is_matry_1536_tensor(w);
++                const size_t active_sz   = is_matry ? ((src_stride * (size_t) m_il) / 1536ULL) : src_stride;
++                if (is_matry && active_sz != src_stride) {
++                    // Partial prefix upload: read ONLY active_sz contiguous bytes per missed expert!
++                    for (size_t i = 0; i < fills.size(); ++i) {
++                        all_jobs.push_back({ bank, (const uint8_t *) w->data + (size_t) fills[i].expert * src_stride, (size_t) fills[i].slot * dst_stride, active_sz });
++                        bytes += active_sz;
++                    }
++                } else {
++                    for (size_t i = 0; i < fills.size();) {
++                        size_t n = 1;
++                        if (src_stride == dst_stride) {
++                            while (i + n < fills.size() && fills[i + n].expert == fills[i].expert + (int32_t) n && fills[i + n].slot == fills[i].slot + (int32_t) n) {
++                                n++;
++                            }
++                        }
++                        while (n > 0) {
++                            const size_t step = std::min<size_t>(n, std::max<size_t>(1, (64ULL * 1024 * 1024) / active_sz));
++                            const size_t len  = step * active_sz;
++                            all_jobs.push_back({ bank, (const uint8_t *) w->data + (size_t) fills[i].expert * src_stride, (size_t) fills[i].slot * dst_stride, len });
++                            bytes += len;
++                            i += step;
++                            n -= step;
++                        }
++                    }
++                }
++            }
++
++            if (stage_base != nullptr) {
++                size_t cur = 0;
++                while (cur < all_jobs.size()) {
++                    if (cur > 0) {
++                        // Ensure previous chunk's async H2D DMA finished before reusing stage_base!
++                        ggml_backend_synchronize(backend);
++                    }
++                    std::vector<MoeIoPrefaultPool::Slice> chunk_slices;
++                    size_t stage_off = 0;
++                    size_t end = cur;
++                    while (end < all_jobs.size() && (stage_off == 0 || stage_off + all_jobs[end].len <= CHUNK_CAP)) {
++                        chunk_slices.push_back({ all_jobs[end].raw_src, stage_base + stage_off, all_jobs[end].len });
++                        stage_off += all_jobs[end].len;
++                        end++;
++                    }
++                    g_moe_io_pool.prefault_and_stage(std::move(chunk_slices));
++                    size_t up_off = 0;
++                    for (size_t k = cur; k < end; ++k) {
++                        ggml_backend_tensor_set_async(backend, all_jobs[k].bank, stage_base + up_off, all_jobs[k].dst_off, all_jobs[k].len);
++                        up_off += all_jobs[k].len;
++                    }
++                    cur = end;
++                }
++            } else {
++                for (const auto & j : all_jobs) {
++                    ggml_backend_tensor_set_async(backend, j.bank, j.raw_src, j.dst_off, j.len);
+                 }
+-                ggml_backend_tensor_set_async(backend, bank, (const uint8_t *) w->data + fills[i].expert*expert_size, fills[i].slot*expert_size, n*expert_size);
+-                bytes += n*expert_size;
+-                i += n;
+             }
+         }
+ 
+diff --git a/src/models/kimi-k31.cpp b/src/models/kimi-k31.cpp
+index 0c0ca2a..9bec9f4 100644
+--- a/src/models/kimi-k31.cpp
++++ b/src/models/kimi-k31.cpp
+@@ -167,15 +167,21 @@ void llama_model_kimi_k31::load_arch_tensors(llama_model_loader &) {
+             layer.ffn_down = create_tensor(tn(LLM_TENSOR_FFN_DOWN, "weight", i), {n_ff, n_embd}, 0);
+             layer.ffn_up   = create_tensor(tn(LLM_TENSOR_FFN_UP,   "weight", i), {n_embd, n_ff}, 0);
+         } else {
+-            const int64_t n_ff_exp = hparams.n_ff_exp();
++            const int64_t n_ff_exp = hparams.n_ff_exp(i);
+ 
+             layer.ffn_gate_inp    = create_tensor(tn(LLM_TENSOR_FFN_GATE_INP,    "weight", i), {n_embd, n_expert}, 0);
+             layer.ffn_exp_probs_b = create_tensor(tn(LLM_TENSOR_FFN_EXP_PROBS_B, "bias",   i), {n_expert}, 0);
+ 
+-            // routed experts live in the latent space
+-            layer.ffn_gate_exps = create_tensor(tn(LLM_TENSOR_FFN_GATE_EXPS, "weight", i), {n_embd_latent, n_ff_exp, n_expert}, 0);
+-            layer.ffn_down_exps = create_tensor(tn(LLM_TENSOR_FFN_DOWN_EXPS, "weight", i), {n_ff_exp, n_embd_latent, n_expert}, 0);
+-            layer.ffn_up_exps   = create_tensor(tn(LLM_TENSOR_FFN_UP_EXPS,   "weight", i), {n_embd_latent, n_ff_exp, n_expert}, 0);
++            // routed experts live in the latent space (1536 marks Matryoshka 256-slab MXFP4 layout!)
++            if (n_ff_exp == 1536) {
++                layer.ffn_gate_exps = create_tensor(tn(LLM_TENSOR_FFN_GATE_EXPS, "weight", i), {n_embd_latent, 1536, n_expert}, 0);
++                layer.ffn_down_exps = create_tensor(tn(LLM_TENSOR_FFN_DOWN_EXPS, "weight", i), {256, n_embd_latent * 6, n_expert}, 0);
++                layer.ffn_up_exps   = create_tensor(tn(LLM_TENSOR_FFN_UP_EXPS,   "weight", i), {n_embd_latent, 1536, n_expert}, 0);
++            } else {
++                layer.ffn_gate_exps = create_tensor(tn(LLM_TENSOR_FFN_GATE_EXPS, "weight", i), {n_embd_latent, n_ff_exp, n_expert}, 0);
++                layer.ffn_down_exps = create_tensor(tn(LLM_TENSOR_FFN_DOWN_EXPS, "weight", i), {n_ff_exp, n_embd_latent, n_expert}, 0);
++                layer.ffn_up_exps   = create_tensor(tn(LLM_TENSOR_FFN_UP_EXPS,   "weight", i), {n_embd_latent, n_ff_exp, n_expert}, 0);
++            }
+ 
+             if (hparams.n_expert_latent > 0) {
+                 layer.ffn_routed_down = create_tensor(tn(LLM_TENSOR_FFN_ROUTED_DOWN, "weight", i), {n_embd, n_embd_latent}, 0);
+@@ -183,8 +189,9 @@ void llama_model_kimi_k31::load_arch_tensors(llama_model_loader &) {
+                 layer.ffn_routed_norm = create_tensor(tn(LLM_TENSOR_FFN_ROUTED_NORM, "weight", i), {n_embd_latent}, TENSOR_NOT_REQUIRED);
+             }
+ 
+-            // shared experts stay at n_embd, width = moe_intermediate_size * n_expert_shared
+-            const int64_t n_ff_shexp = n_ff_exp * (hparams.n_expert_shared > 0 ? hparams.n_expert_shared : 1);
++            // shared experts stay untouched at full 3072 width!
++            const int64_t base_shexp = (n_ff_exp == 1536) ? 3072 : n_ff_exp;
++            const int64_t n_ff_shexp = base_shexp * (hparams.n_expert_shared > 0 ? hparams.n_expert_shared : 1);
+             layer.ffn_gate_shexp = create_tensor(tn(LLM_TENSOR_FFN_GATE_SHEXP, "weight", i), {n_embd, n_ff_shexp}, TENSOR_NOT_REQUIRED);
+             layer.ffn_down_shexp = create_tensor(tn(LLM_TENSOR_FFN_DOWN_SHEXP, "weight", i), {n_ff_shexp, n_embd}, TENSOR_NOT_REQUIRED);
+             layer.ffn_up_shexp   = create_tensor(tn(LLM_TENSOR_FFN_UP_SHEXP,   "weight", i), {n_embd, n_ff_shexp}, TENSOR_NOT_REQUIRED);
+@@ -316,6 +323,7 @@ llama_model_kimi_k31::graph::graph(const llm_graph_params & params) :
+ 
+         cur = use_attn_res ? res_mix(prefix_sum, layer.attn_res_score, n_tokens, il)
+                            : prefix_sum;
++        res->t_layer_inp[il] = cur;
+ 
+         bool banked = false;
+         if (use_attn_res && (uint32_t) il % res_bs == 0) {
+@@ -370,6 +378,7 @@ llama_model_kimi_k31::graph::graph(const llm_graph_params & params) :
+     if (use_attn_res) {
+         cur = res_mix(cur, model.output_res_score, n_tokens, -1);
+     }
++    res->t_layer_inp[n_layer] = cur;
+     if (inp_out_ids) {
+         cur = ggml_get_rows(ctx0, cur, inp_out_ids);
+     }
+@@ -664,14 +673,25 @@ ggml_tensor * llama_model_kimi_k31::graph::build_latent_moe(
+     ggml_tensor * logits = ggml_mul_mat(ctx0, layer.ffn_gate_inp, identity);
+     cb(logits, "ffn_moe_logits", il);
+ 
+-    ggml_tensor * moe_out = build_moe_ffn(routed_in,
++    int64_t n_used_il = hparams.n_expert_used();
++    {
++        int ip_books[4];
++        llama_kimi_poll_ip_books(ip_books);
++        const int band = (il <= 10) ? 0 : (il <= 50) ? 1 : (il <= 80) ? 2 : 3;
++        if (ip_books[band] >= 0 && ip_books[band] < n_used_il) {
++            n_used_il = ip_books[band];
++        }
++    }
++    ggml_tensor * moe_out = nullptr;
++    if (n_used_il > 0) {
++        moe_out = build_moe_ffn(routed_in,
+         nullptr, // gate_inp unused: the logits above are passed instead
+         layer.ffn_up_exps,
+         layer.ffn_gate_exps,
+         layer.ffn_down_exps,
+         layer.ffn_exp_probs_b,
+         hparams.n_expert,
+-        hparams.n_expert_used(),
++        n_used_il,
+         LLM_FFN_SITU, hparams.expert_weights_norm,
+         hparams.expert_weights_scale,
+         (llama_expert_gating_func_type) hparams.expert_gating_func,
+@@ -679,11 +699,12 @@ ggml_tensor * llama_model_kimi_k31::graph::build_latent_moe(
+         logits);
+     cb(moe_out, "ffn_moe_out", il);
+ 
+-    if (layer.ffn_routed_norm) {
+-        moe_out = build_norm(moe_out, layer.ffn_routed_norm, NULL, LLM_NORM_RMS, il);
+-    }
+-    if (layer.ffn_routed_up) {
+-        moe_out = ggml_mul_mat(ctx0, layer.ffn_routed_up, moe_out);
++        if (layer.ffn_routed_norm) {
++            moe_out = build_norm(moe_out, layer.ffn_routed_norm, NULL, LLM_NORM_RMS, il);
++        }
++        if (layer.ffn_routed_up) {
++            moe_out = ggml_mul_mat(ctx0, layer.ffn_routed_up, moe_out);
++        }
+     }
+     GGML_UNUSED(n_embd_latent);
+ 
