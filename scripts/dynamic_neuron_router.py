@@ -1,13 +1,16 @@
-"""Three-Tier Dynamic Neuron Activation Controller for Matryoshka-MoE-SSD.
+"""V4 Dynamic Specialist-Set & Neuron-Width Controller for Matryoshka-MoE-SSD.
 
-Automatically shifts Kimi K3.1 Pro's active (K_experts x M_neurons) budget in <0.5 ms
-via /dev/shm/kimi_mxfp4.cfg while preserving a single warm KV cache on :8042:
-  - TURBO  (chat / summaries / JSON / simple edits):  3,1,4,8  512,512,512,768
-  - CODE   (SQL / single-file Python / tool calls):   4,2,6,12 768,512,768,1024
-  - OPUS   (multi-file debug / stack traces / math):  8,4,12,16 1024,1024,1024,1536
+Automatically shifts Kimi K3.1 Pro's active (K_experts x M_neurons x TopP_set) budget
+in <50 ms via /dev/shm/kimi_mxfp4.cfg while preserving a single warm KV cache on :8042:
+  Format: "K0,K1,K2,K3 M0,M1,M2,M3 rho r_full,r_mid top_p,w_rel"
+  - TURBO  (chat / summaries / JSON):            3,1,4,8   1536,1536,1536,1536 0.90 1,2 0.85,0.08
+  - CODE   (SQL / Python / API & tool calls):    4,2,6,12  1536,1536,1536,1536 0.92 1,3 0.75,0.10
+  - OPUS   (multi-file debug / math / proofs):   6,3,10,16 1536,1536,1536,1536 0.94 2,4 0.78,0.08
 
-Also monitors D-Spark draft acceptance telemetry after each response to adaptively
-upshift neuron depth when draft acceptance falls below threshold (high token surprise).
+Inside each layer, V4 sorts selected experts by true unbiased router weight (fixing
+CUDA topk_moe's biased ordering), keeps already-cached L1 VRAM helpers active for free,
+routes cold low-confidence misses past `top_p` to zeroed GPU slots (0 NVMe reads, 0 VRAM
+evictions), and backs the 20 GiB V100 L1 cache with a 38 GiB Host-RAM L2 256-neuron slab cache.
 """
 import argparse
 import json
@@ -19,9 +22,9 @@ from pathlib import Path
 CFG_PATH = Path("/dev/shm/kimi_mxfp4.cfg")
 
 PROFILES = {
-    "turbo": "3,1,4,8 512,512,512,768",
-    "code":  "4,2,6,12 768,512,768,1024",
-    "opus":  "8,4,12,16 1024,1024,1024,1536",
+    "turbo": "3,1,4,8 1536,1536,1536,1536 0.90 1,2 0.85,0.08",
+    "code":  "4,2,6,12 1536,1536,1536,1536 0.92 1,3 0.75,0.10",
+    "opus":  "6,3,10,16 1536,1536,1536,1536 0.94 2,4 0.78,0.08",
 }
 
 OPUS_PAT = re.compile(
@@ -60,6 +63,7 @@ def apply_gear(gear: str) -> str:
 
 class DynamicNeuronProxy(BaseHTTPRequestHandler):
     upstream = "http://127.0.0.1:8042"
+    sticky_boost = False
 
     def do_POST(self):
         length = int(self.headers.get("Content-Length", "0"))
@@ -71,6 +75,8 @@ class DynamicNeuronProxy(BaseHTTPRequestHandler):
                 body.get("messages", []),
                 str(body.get("reasoning_effort", "")),
             )
+            if DynamicNeuronProxy.sticky_boost and gear == "turbo":
+                gear = "code"
         except Exception:
             pass
 
@@ -84,6 +90,16 @@ class DynamicNeuronProxy(BaseHTTPRequestHandler):
         with urllib.request.urlopen(req, timeout=1800) as resp:
             out = resp.read()
             status = resp.status
+
+        # Inspect D-Spark draft acceptance telemetry to upshift next turn if surprise was high
+        try:
+            j = json.loads(out.decode("utf-8"))
+            tm = j.get("timings", {})
+            dn = tm.get("draft_n", 0)
+            da = tm.get("draft_n_accepted", 0)
+            DynamicNeuronProxy.sticky_boost = bool(dn >= 14 and (da / max(dn, 1)) < 0.28)
+        except Exception:
+            pass
 
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
@@ -101,7 +117,7 @@ def main():
     args = ap.parse_args()
     DynamicNeuronProxy.upstream = args.upstream.rstrip("/")
     srv = ThreadingHTTPServer((args.host, args.port), DynamicNeuronProxy)
-    print(f"[DynamicNeuronProxy] Listening on http://{args.host}:{args.port} -> {args.upstream}", flush=True)
+    print(f"[DynamicNeuronProxy-V4] Listening on http://{args.host}:{args.port} -> {args.upstream}", flush=True)
     srv.serve_forever()
 
 
